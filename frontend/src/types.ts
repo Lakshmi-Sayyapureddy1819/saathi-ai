@@ -48,6 +48,11 @@ export interface SessionView {
   grounding_mode?: GroundingModeName;
 }
 export interface SessionCreated { session_token: string; session: SessionView }
+
+/** Browser-measured recognition facts for one spoken turn. Numbers only; never transcript text. */
+export interface VoiceTurnTiming { endpoint_wait_ms: number; stt_confidence: number | null; transcript_chars: number }
+/** Browser-measured playback of one reply, keyed by the reply's trace id. */
+export interface VoicePlaybackReport { trace_id: string; tts_first_audio_ms: number | null; tts_ms: number; barged_in: boolean }
 export interface ConfigView {
   llm_configured: boolean; coordinator_console_enabled: boolean; max_message_chars: number;
   grounding_mode?: "mode_a_rag" | "mode_b_facts"; retriever?: string;

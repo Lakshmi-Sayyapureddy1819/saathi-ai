@@ -298,22 +298,25 @@ class LabTools:
     def cancel_booking(self, booking_id: str, member_id: str, trace_id: Optional[str] = None) -> CancelResult:
         """Cancel a confirmed booking and free its slot. Deterministic; a member can only cancel their own."""
         with span("tool:cancel_booking", trace_id or new_trace_id(), kind="tool", booking_id=booking_id,
-                  member_id=member_id) as s:
+                  member_id=member_id, input={"booking_id": booking_id}) as s:
             rec = self.get_booking(booking_id, member_id)
             if rec is None:
                 s.set(status="not_found")
+                s.set_output({"status": "not_found"})
                 return CancelResult(status="not_found")
             if rec.partner_ref:
                 try:
                     self.backend.release(rec.partner_ref)
                 except PartnerUnavailable as e:  # never claim a cancellation the partner did not make
                     s.set(status="partner_unavailable", error=str(e))
+                    s.set_output({"status": "partner_unavailable"})
                     return CancelResult(status="partner_unavailable", booking=rec)
             del self._bookings[booking_id]
             self._booked.discard((rec.package_id, rec.date, rec.slot))
             if self.store is not None:
                 self.store.delete_booking(booking_id)
             s.set(status="cancelled")
+            s.set_output({"status": "cancelled"})
             return CancelResult(status="cancelled", booking=rec)
 
     def book_test(self, package_id: str, member_id: str, slot: str, date: Date,

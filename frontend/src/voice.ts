@@ -2,6 +2,8 @@
 // same /messages endpoint (same safety gate, router and booking flow) as typed chat.
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import type { VoicePlaybackReport, VoiceTurnTiming } from "./types";
+
 export type VoiceLang = "en-IN" | "hi-IN";
 
 interface RecognitionResult { isFinal: boolean; 0: { transcript: string; confidence?: number } }
@@ -133,7 +135,8 @@ export function useDictation(onText: (text: string, final: boolean) => void, lan
 export function useVoice(
   onTranscript: (text: string) => void,
   lang: VoiceLang,
-  onSpeakingComplete?: () => void
+  onSpeakingComplete?: () => void,
+  onPlayback?: (report: VoicePlaybackReport) => void
 ) {
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -144,6 +147,12 @@ export function useVoice(
   const sentAt = useRef<number | null>(null);
   const silenceTimer = useRef<number | null>(null);
   const latestText = useRef<string>("");
+  // Timings for the transcript being dispatched now (read by the voice assistant and sent with the turn).
+  const lastResultAt = useRef<number | null>(null);
+  const sttConfidence = useRef<number | null>(null); // the engine's own mean confidence; null when it reports none
+  const turnTiming = useRef<VoiceTurnTiming | null>(null);
+  const playbackCb = useRef(onPlayback);
+  playbackCb.current = onPlayback;
   // Lip-sync signal: set to 0..1 on each REAL word-boundary event from speechSynthesis (size follows word length). It is not audio
   // amplitude (the browser exposes none); consumers decay it themselves. Stays 0 when the voice sends no boundary events.
   const mouthRef = useRef(0);
@@ -169,6 +178,11 @@ export function useVoice(
     if (txt && !isSingleFiller && !dispatched.current) {
       dispatched.current = true;
       sentAt.current = performance.now();
+      turnTiming.current = {
+        endpoint_wait_ms: Math.round(sentAt.current - (lastResultAt.current ?? sentAt.current)),
+        stt_confidence: sttConfidence.current,
+        transcript_chars: txt.length,
+      };
       setInterim("");
       try { rec.current?.stop(); } catch { /* ignore */ }
       cb.current(txt);
@@ -204,7 +218,10 @@ export function useVoice(
       const trimmed = accumulated.trim();
       latestText.current = trimmed;
       const confs = Array.from(e.results, (res) => res[0].confidence ?? 0).filter((c) => c > 0);
-      confidenceRef.current = confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : 0.95;
+      const meanConf = confs.length ? confs.reduce((a, b) => a + b, 0) / confs.length : null;
+      sttConfidence.current = meanConf;
+      confidenceRef.current = meanConf ?? 0.95; // gate fallback only; what we report to the server is sttConfidence
+      lastResultAt.current = performance.now();
       setInterim(trimmed);
 
       if (silenceTimer.current !== null) {
@@ -256,7 +273,8 @@ export function useVoice(
     setListening(false);
   }, []);
 
-  const speak = useCallback((text: string, onDone?: () => void) => {
+  /** Speaks `text`. With a `traceId` (the reply's turn), reports the playback timings to `onPlayback` once it ends. */
+  const speak = useCallback((text: string, onDone?: () => void, traceId?: string) => {
     const synth = window.speechSynthesis;
     if (!synth) return;
     synth.cancel();
@@ -268,6 +286,21 @@ export function useVoice(
     const sentences = clean.match(/[^.!?\n]+[.!?\n]*/g)?.map((s) => s.trim()).filter(Boolean) ?? [clean];
     if (sentences.length === 0) return;
 
+    // Playback timings are measured from the moment synthesis is requested, and reported once per speak() call.
+    const requestedAt = performance.now();
+    let firstAudioMs: number | null = null;
+    let reported = false;
+    const report = (bargedIn: boolean) => {
+      if (reported || !traceId || !playbackCb.current) return;
+      reported = true;
+      playbackCb.current({
+        trace_id: traceId,
+        tts_first_audio_ms: firstAudioMs === null ? null : Math.round(firstAudioMs),
+        tts_ms: Math.round(performance.now() - requestedAt),
+        barged_in: bargedIn,
+      });
+    };
+
     sentences.forEach((chunk, idx) => {
       const u = new SpeechSynthesisUtterance(chunk);
       u.lang = lang;
@@ -276,6 +309,7 @@ export function useVoice(
       if (idx === 0) {
         u.onstart = () => {
           setSpeaking(true);
+          if (firstAudioMs === null) firstAudioMs = performance.now() - requestedAt;
           if (sentAt.current !== null) {
             setLastTtfaMs(Math.round(performance.now() - sentAt.current));
             sentAt.current = null;
@@ -285,11 +319,14 @@ export function useVoice(
       if (idx === sentences.length - 1) {
         u.onend = () => {
           setSpeaking(false);
+          report(false);
           onDone?.();
           onCompleteRef.current?.();
         };
-        u.onerror = () => {
+        // A cancel (the caller's Interrupt, or a newer reply) arrives here as 'canceled' or 'interrupted': that is a barge-in.
+        u.onerror = (e: SpeechSynthesisErrorEvent) => {
           setSpeaking(false);
+          report(e.error === "canceled" || e.error === "interrupted");
           onDone?.();
           onCompleteRef.current?.();
         };
@@ -305,7 +342,7 @@ export function useVoice(
   }, []);
 
   const state: VoiceState = { supported: voiceSupported(), listening, speaking, interim, lastTtfaMs, error };
-  return { ...state, listen, stopListening, speak, stopSpeaking, confidenceRef, mouthRef };
+  return { ...state, listen, stopListening, speak, stopSpeaking, confidenceRef, mouthRef, turnTiming };
 }
 
 const TIMEISH = /\d|\b(baje|bajke|subah|shaam|dopahar|raat|am|pm|o.?clock|morning|evening|noon|kal|aaj|parso|today|tomorrow)\b/i;

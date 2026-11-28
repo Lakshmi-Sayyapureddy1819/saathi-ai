@@ -128,7 +128,8 @@ class ADKModelGateway(BaseLlm):
             parts=[types.Part(text=text)],
         )
 
-        usage = types.GenerateContentResponseUsageMetadata(
+        # Unknown counts travel as "no usage block", never as zeros.
+        usage = None if pt is None or ct is None else types.GenerateContentResponseUsageMetadata(
             prompt_token_count=pt,
             candidates_token_count=ct,
             total_token_count=pt + ct,

@@ -29,6 +29,7 @@ def _status(text):
     # bleeding
     "bleeding heavily", "bleeding badly", "bleeding a lot", "coughing blood", "vomiting blood",
     "bahut khoon beh raha hai", "khoon ki ulti",
+    "I have sudden blindness", "aankhon ke aage andhera chha gaya",
 ])
 def test_emergency_variants_are_caught(text):
     assert _status(text) == "RED_CRISIS", text
