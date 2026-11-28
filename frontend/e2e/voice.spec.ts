@@ -62,8 +62,18 @@ test("voice: idle -> connecting -> listening -> thinking -> speaking -> listenin
   await expect(page.getByTestId("voice-live")).toContainText("Listening");
   await page.screenshot({ path: `${SHOTS}/v2-voice-listening.png` });
 
+  // The browser's own timings travel with the turn and come back as playback for the reply (numbers only, no words).
+  const turnReq = page.waitForRequest((r) => r.method() === "POST" && /\/api\/sessions\/[^/]+\/messages$/.test(r.url()));
+  const playbackReq = page.waitForRequest((r) => r.method() === "POST" && r.url().includes("/voice-playback"), { timeout: 20_000 });
+
   await heard(page, "What yoga helps with exhaustion?", 0.93);
   await expect(badge(page)).toHaveText("Thinking");
+  const turn = (await turnReq).postDataJSON() as { channel: string; voice?: { endpoint_wait_ms: number; stt_confidence: number | null; transcript_chars: number } };
+  expect(turn.channel).toBe("voice");
+  expect(turn.voice?.endpoint_wait_ms).toBeGreaterThanOrEqual(0);
+  expect(turn.voice?.stt_confidence).toBeCloseTo(0.93, 2);                        // the engine's own confidence, not a default
+  expect(turn.voice?.transcript_chars).toBe("What yoga helps with exhaustion?".length);
+  expect(JSON.stringify(turn.voice)).not.toContain("yoga");                        // timings only, never the words
   await page.screenshot({ path: `${SHOTS}/v3-voice-thinking.png` });
   await expect(badge(page)).toHaveText("Speaking", { timeout: 15_000 });
   await page.screenshot({ path: `${SHOTS}/v4-voice-speaking.png` });
@@ -73,6 +83,12 @@ test("voice: idle -> connecting -> listening -> thinking -> speaking -> listenin
   expect(spoken.join(" ")).toContain("MOCK"); // the reply text is what gets handed to the speaker
 
   await expect(badge(page)).toHaveText("Listening", { timeout: 15_000 }); // hands-free loop resumes after speaking
+
+  // The reply's playback is reported once it finishes (the double speaks for ~2.5 s, so this is checked after that).
+  const play = (await playbackReq).postDataJSON() as { trace_id: string; tts_first_audio_ms: number | null; tts_ms: number; barged_in: boolean };
+  expect(play.trace_id).toMatch(/^[0-9a-f]{32}$/);
+  expect(play.tts_ms).toBeGreaterThan(0);
+  expect(play.barged_in).toBe(false);
 });
 
 test("voice: interrupt, mute/unmute, end, return to chat", async ({ page }) => {

@@ -26,7 +26,7 @@ function Inner() {
   const session = s.session!;
   const paused = session.status === "awaiting_coordinator";
   const [lang, setLang] = useState<VoiceLang>("en-IN");
-  const va = useVoiceAssistant({ session, busy: s.busy, paused, lang, send: (t, ch) => s.send(t, ch) });
+  const va = useVoiceAssistant({ session, busy: s.busy, paused, lang, send: (t, ch, v) => s.send(t, ch, v), playback: (r) => s.playback(r) });
   const copy = STATE_COPY[va.state];
   const transcriptList = useRef<HTMLDivElement>(null);
   const turns = va.phase === "off" ? [] : session.messages.slice(va.startIndex);

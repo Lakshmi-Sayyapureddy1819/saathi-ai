@@ -164,8 +164,8 @@ class AdkSaathi:
         return AdkTurnResult(response=str(stored.state.get("response", "")), session=final,
                              pending_interrupt_id=interrupt_id)
 
-    async def turn(self, user_text: str, session: UserSessionState) -> AdkTurnResult:
-        session.trace_id = new_trace_id()
+    async def turn(self, user_text: str, session: UserSessionState, trace_id: Optional[str] = None) -> AdkTurnResult:
+        session.trace_id = trace_id or new_trace_id()  # the API passes its own id when it records client-side spans first
         delta: dict = {"user_text": user_text, "response": ""}
         if session.session_id not in self._seeded:  # first turn seeds the typed session
             self._seeded.add(session.session_id)

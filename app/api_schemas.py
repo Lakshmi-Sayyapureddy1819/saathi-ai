@@ -34,9 +34,25 @@ class SetGroundingRequest(_Frozen):
     mode: GroundingModeName
 
 
+class VoiceTurnTiming(_Frozen):
+    """Browser-measured facts about how one spoken turn was recognised. Numbers only: no transcript text is accepted."""
+    endpoint_wait_ms: Annotated[float, Field(ge=0, le=60_000)]  # last recognised word -> turn dispatched (includes the pause rule)
+    stt_confidence: Optional[Annotated[float, Field(ge=0, le=1)]] = None  # None = the engine reported none
+    transcript_chars: Annotated[int, Field(ge=1, le=MAX_MESSAGE_CHARS)]
+
+
+class VoicePlaybackReport(_Frozen):
+    """Browser-measured playback of the reply for one trace. Times are from the moment speech synthesis was requested."""
+    trace_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+    tts_first_audio_ms: Optional[Annotated[float, Field(ge=0, le=60_000)]] = None  # None = no audio started
+    tts_ms: Annotated[float, Field(ge=0, le=600_000)]
+    barged_in: bool = False
+
+
 class SendMessageRequest(_Frozen):
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_MESSAGE_CHARS)]
     channel: Optional[Literal["web", "voice"]] = "web"
+    voice: Optional[VoiceTurnTiming] = None  # only with channel="voice"
 
 
 class CoordinatorDecisionRequest(_Frozen):

@@ -1,5 +1,6 @@
 import type {
   ApprovalItem, ConfigView, GroundingModeName, Member, Readiness, PackageOption, Program, ReminderCallResult, SessionCreated, SessionView,
+  VoicePlaybackReport, VoiceTurnTiming,
 } from "./types";
 
 export const API_URL: string = (import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
@@ -33,6 +34,7 @@ async function request<T>(path: string, init: RequestInit = {}, headers: Record<
     } catch { /* non-JSON error body */ }
     throw new ApiError(res.status, detail);
   }
+  if (res.status === 204) return undefined as T; // no body (e.g. playback reports)
   return (await res.json()) as T;
 }
 
@@ -48,8 +50,11 @@ export const api = {
     request<SessionCreated>("/api/sessions", { method: "POST", body: JSON.stringify({ member_id: memberId }) }),
   getSession: (id: string, token: string) =>
     request<SessionView>(`/api/sessions/${id}`, {}, bearer(token)),
-  send: (id: string, token: string, text: string, channel: "web" | "voice" = "web") =>
-    request<SessionView>(`/api/sessions/${id}/messages`, { method: "POST", body: JSON.stringify({ text, channel }) }, bearer(token)),
+  send: (id: string, token: string, text: string, channel: "web" | "voice" = "web", voice?: VoiceTurnTiming) =>
+    request<SessionView>(`/api/sessions/${id}/messages`,
+      { method: "POST", body: JSON.stringify({ text, channel, ...(voice ? { voice } : {}) }) }, bearer(token)),
+  voicePlayback: (id: string, token: string, report: VoicePlaybackReport) =>
+    request<void>(`/api/sessions/${id}/voice-playback`, { method: "POST", body: JSON.stringify(report) }, bearer(token)),
   setGrounding: (id: string, token: string, mode: GroundingModeName) =>
     request<SessionView>(`/api/sessions/${id}/grounding`, { method: "POST", body: JSON.stringify({ mode }) }, bearer(token)),
   reminderCall: (id: string, token: string) =>

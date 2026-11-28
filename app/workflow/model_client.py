@@ -15,15 +15,35 @@ from pydantic import BaseModel, ConfigDict
 from app.observability.tracer import span, new_trace_id
 
 
+class TokenUsage(BaseModel):
+    """Token counts as the provider reported them. None = the provider did not report it (unknown, NOT zero).
+
+    Semantics (verified against the provider SDK/API shapes, see tests/test_provider_usage.py):
+      prompt_tokens       total input tokens, INCLUDING cached_input_tokens (both Gemini and OpenAI count it this way)
+      cached_input_tokens the subset of prompt_tokens served from the provider's prompt cache
+      completion_tokens   output tokens; for Gemini this includes thinking tokens (billed as output)
+    """
+    model_config = ConfigDict(frozen=True)
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    cached_input_tokens: Optional[int] = None
+    provider_total_tokens: Optional[int] = None
+    usage_reported: bool = False  # False: the response carried no usage block at all
+
+
 class LLMResult(BaseModel):
-    """Typed result of one model call. Token counts come from provider usage metadata."""
+    """Typed result of one model call. Token counts come from provider usage metadata; None = unknown."""
     model_config = ConfigDict(frozen=True)
     text: str
     model: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    cached_input_tokens: Optional[int] = None
+    provider_total_tokens: Optional[int] = None
+    usage_reported: bool = False
     latency_ms: float = 0.0
-    cost_usd: float = 0.0
+    cost_usd: Optional[float] = None  # None = not priceable (unknown model or unknown tokens); never a silent 0
+    cost_status: str = "unknown"      # "ok" | "unknown_model" | "unknown_tokens" | "mock"
     mock: bool = False
 
 
@@ -31,31 +51,138 @@ class PricingEntry(BaseModel):
     model_config = ConfigDict(frozen=True)
     input_per_mtok: float
     output_per_mtok: float
+    cached_input_per_mtok: Optional[float] = None  # None = no verified cached-input price for this entry
     effective_from: date = date.min  # the newest entry whose date <= today applies
+    min_prompt_tokens: int = 0       # prompt-size tier: entry applies to prompts >= this many tokens
+    max_prompt_tokens: Optional[int] = None  # ... and <= this (None = no upper bound)
+    source: str = ""                 # where the number was read from
+    verified_on: Optional[date] = None  # the date the number was checked against that source
 
 
-# USD per 1M tokens, Standard paid tier. Verified 2026-11-22 against aistudio.google.com/docs/pricing and
-# OpenAI API pricing. gemini-3.8-flash doubles on 2027-01-01 (published schedule), so entries are date-aware.
-# gemini-2.5-* stays only for historical traces: Google shuts them down 2026-12-01.
+# USD per 1M tokens, standard paid tier. Each entry names its source and the date it was last checked.
+#   Gemini: https://aistudio.google.com/docs/pricing (checked 2026-11-28). Prices: input, output (incl. thinking),
+#           context-cache input. gemini-3.8-flash changes on 2027-01-01 (the page: "$1.50 starting January 1, 2027").
+#           gemini-2.5-pro has a second tier above 200k prompt tokens; a prompt above 200k with no tier -> cost unknown.
+#   OpenAI: https://developers.openai.com/api/docs/pricing (checked 2026-11-28). Standard table: input, cached input, output.
+#   llama3.2: self-hosted through Ollama, so no provider charge. Recorded as a deliberate 0 price (not an unknown).
+# gemini-2.5-* is kept only for historical traces: Google routes it away on 2026-12-01 (see the same page).
+GEMINI_SRC = "https://aistudio.google.com/docs/pricing"
+OPENAI_SRC = "https://developers.openai.com/api/docs/pricing"
+PRICE_CHECKED = date(2026, 11, 28)
 PRICING: dict[str, List[PricingEntry]] = {
-    "gemini-3.5-flash-lite": [PricingEntry(input_per_mtok=0.30, output_per_mtok=2.50)],
-    "gemini-3.8-flash": [PricingEntry(input_per_mtok=0.75, output_per_mtok=3.75),
-                         PricingEntry(input_per_mtok=1.50, output_per_mtok=7.50, effective_from=date(2027, 1, 1))],
-    "gemini-2.5-flash": [PricingEntry(input_per_mtok=0.30, output_per_mtok=2.50)],
-    "gemini-2.5-pro": [PricingEntry(input_per_mtok=1.25, output_per_mtok=10.00)],
-    "gpt-4o-mini": [PricingEntry(input_per_mtok=0.15, output_per_mtok=0.60)],
-    "gpt-4o": [PricingEntry(input_per_mtok=2.50, output_per_mtok=10.00)],
-    "llama3.2": [PricingEntry(input_per_mtok=0.0, output_per_mtok=0.0)],
+    "gemini-3.5-flash-lite": [PricingEntry(input_per_mtok=0.30, output_per_mtok=2.50, cached_input_per_mtok=0.03,
+                                           source=GEMINI_SRC, verified_on=PRICE_CHECKED)],
+    "gemini-3.8-flash": [
+        PricingEntry(input_per_mtok=0.75, output_per_mtok=3.75, cached_input_per_mtok=0.075,
+                     source=GEMINI_SRC, verified_on=PRICE_CHECKED),
+        PricingEntry(input_per_mtok=1.50, output_per_mtok=7.50, cached_input_per_mtok=0.15,
+                     effective_from=date(2027, 1, 1), source=GEMINI_SRC, verified_on=PRICE_CHECKED)],
+    "gemini-2.5-flash": [PricingEntry(input_per_mtok=0.30, output_per_mtok=2.50, cached_input_per_mtok=0.03,
+                                      source=GEMINI_SRC, verified_on=PRICE_CHECKED)],
+    "gemini-2.5-pro": [
+        PricingEntry(input_per_mtok=1.25, output_per_mtok=10.00, cached_input_per_mtok=0.125, max_prompt_tokens=200_000,
+                     source=GEMINI_SRC, verified_on=PRICE_CHECKED),
+        PricingEntry(input_per_mtok=2.50, output_per_mtok=15.00, cached_input_per_mtok=0.25, min_prompt_tokens=200_001,
+                     source=GEMINI_SRC, verified_on=PRICE_CHECKED)],
+    "gpt-4o-mini": [PricingEntry(input_per_mtok=0.15, output_per_mtok=0.60, cached_input_per_mtok=0.075,
+                                 source=OPENAI_SRC, verified_on=PRICE_CHECKED)],
+    "gpt-4o": [PricingEntry(input_per_mtok=2.50, output_per_mtok=10.00, cached_input_per_mtok=1.25,
+                            source=OPENAI_SRC, verified_on=PRICE_CHECKED)],
+    "llama3.2": [PricingEntry(input_per_mtok=0.0, output_per_mtok=0.0, cached_input_per_mtok=0.0,
+                              source="self-hosted (Ollama): no provider charge", verified_on=PRICE_CHECKED)],
 }
 
+_UNPRICED_LOGGED: set[str] = set()
 
-def _cost(model: str, prompt_tokens: int, completion_tokens: int, today: Optional[date] = None) -> float:
+
+def _price(model: str, prompt_tokens: Optional[int], completion_tokens: Optional[int],
+           today: Optional[date] = None, cached_tokens: Optional[int] = None) -> tuple[Optional[float], str]:
+    """(USD or None, status). Status: ok | unknown_model | unknown_tokens | no_cache_price | no_tier.
+    None is returned instead of a guessed number. A diagnostic is logged once per model and reason."""
     today = today or date.today()
-    applicable = [e for e in PRICING.get(model, []) if e.effective_from <= today]
+
+    def _unknown(reason: str, detail: str) -> tuple[None, str]:
+        key = f"{model}:{reason}"
+        if key not in _UNPRICED_LOGGED:
+            _UNPRICED_LOGGED.add(key)
+            logging.warning("Cost not recorded for model %s (%s): %s. Telemetry shows cost as unknown, not $0.",
+                            model, reason, detail)
+        return None, reason
+
+    if model not in PRICING:
+        return _unknown("unknown_model", "no price entry in PRICING for this model id")
+    if prompt_tokens is None or completion_tokens is None:
+        return None, "unknown_tokens"  # provider did not report counts: nothing to price, not a warning
+    applicable = [e for e in PRICING[model]
+                  if e.effective_from <= today
+                  and (e.max_prompt_tokens is None or prompt_tokens <= e.max_prompt_tokens)
+                  and prompt_tokens >= e.min_prompt_tokens]
     if not applicable:
-        return 0.0
+        return _unknown("no_tier", f"no price tier covers a {prompt_tokens}-token prompt")
     p = max(applicable, key=lambda e: e.effective_from)
-    return (prompt_tokens * p.input_per_mtok + completion_tokens * p.output_per_mtok) / 1_000_000
+    cached = cached_tokens or 0
+    if cached and p.cached_input_per_mtok is None:
+        return _unknown("no_cache_price", "cached input tokens reported but no cached-input price is recorded")
+    cached_rate = p.cached_input_per_mtok if p.cached_input_per_mtok is not None else p.input_per_mtok
+    uncached = max(prompt_tokens - cached, 0)
+    usd = (uncached * p.input_per_mtok + cached * cached_rate + completion_tokens * p.output_per_mtok) / 1_000_000
+    return usd, "ok"
+
+
+def _cost(model: str, prompt_tokens: Optional[int], completion_tokens: Optional[int],
+          today: Optional[date] = None, cached_tokens: Optional[int] = None) -> Optional[float]:
+    """USD cost of one call, or None when it cannot be priced (see _price for the reason)."""
+    return _price(model, prompt_tokens, completion_tokens, today, cached_tokens)[0]
+
+
+# ---------------------------------------------------------------- provider usage extraction (pure, unit-tested)
+def _gemini_usage(usage: object) -> TokenUsage:
+    """google.genai UsageMetadata. No usage block -> unknown. Inside a present block Gemini omits zero-valued counts
+    (protobuf default), so an absent candidates / thoughts / cached count there is 0; an absent prompt count is unknown."""
+    if usage is None:
+        return TokenUsage(usage_reported=False)
+    pt = getattr(usage, "prompt_token_count", None)
+    cand = getattr(usage, "candidates_token_count", None) or 0
+    thoughts = getattr(usage, "thoughts_token_count", None) or 0
+    cached = getattr(usage, "cached_content_token_count", None) or 0
+    return TokenUsage(prompt_tokens=pt, completion_tokens=cand + thoughts, cached_input_tokens=cached,
+                      provider_total_tokens=getattr(usage, "total_token_count", None), usage_reported=True)
+
+
+def _openai_usage(data: dict) -> TokenUsage:
+    """Chat Completions `usage`. prompt_tokens includes prompt_tokens_details.cached_tokens."""
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return TokenUsage(usage_reported=False)
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    return TokenUsage(prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                      cached_input_tokens=cached, provider_total_tokens=usage.get("total_tokens"), usage_reported=True)
+
+
+def _ollama_usage(data: dict) -> TokenUsage:
+    """/api/generate counts. Ollama omits prompt_eval_count when it reused a cached prompt: that stays unknown."""
+    if "prompt_eval_count" not in data and "eval_count" not in data:
+        return TokenUsage(usage_reported=False)
+    return TokenUsage(prompt_tokens=data.get("prompt_eval_count"), completion_tokens=data.get("eval_count"),
+                      usage_reported=True)
+
+
+_TOTAL_MISMATCH_LOGGED: set[str] = set()
+
+
+def _result(text: str, model_id: str, u: TokenUsage, t0: float) -> LLMResult:
+    """Build the typed result, price it, and check the provider's own total against prompt + completion."""
+    if (u.prompt_tokens is not None and u.completion_tokens is not None and u.provider_total_tokens is not None
+            and u.provider_total_tokens != u.prompt_tokens + u.completion_tokens and model_id not in _TOTAL_MISMATCH_LOGGED):
+        _TOTAL_MISMATCH_LOGGED.add(model_id)
+        logging.warning("Provider total_tokens (%s) differs from prompt+completion (%s) for %s; telemetry keeps both.",
+                        u.provider_total_tokens, u.prompt_tokens + u.completion_tokens, model_id)
+    cost, status = _price(model_id, u.prompt_tokens, u.completion_tokens, cached_tokens=u.cached_input_tokens)
+    return LLMResult(text=text, model=model_id, prompt_tokens=u.prompt_tokens, completion_tokens=u.completion_tokens,
+                     cached_input_tokens=u.cached_input_tokens, provider_total_tokens=u.provider_total_tokens,
+                     usage_reported=u.usage_reported, latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                     cost_usd=cost, cost_status=status)
 
 
 # ---------------------------------------------------------------- model health (visible failures)
@@ -265,7 +392,9 @@ class ModelClient:
                 try:
                     result = self._invoke_with_retry(model_id, prompt)
                     s.set(prompt_tokens=result.prompt_tokens, completion_tokens=result.completion_tokens,
-                          cost_usd=result.cost_usd, mock=result.mock)
+                          cached_input_tokens=result.cached_input_tokens,
+                          provider_total_tokens=result.provider_total_tokens, usage_reported=result.usage_reported,
+                          cost_usd=result.cost_usd, cost_status=result.cost_status, mock=result.mock)
                     s.set_output(result.text)
                     if result.text:
                         if not result.mock:
@@ -313,7 +442,8 @@ class ModelClient:
                 # "I can't reach my AI model right now" reply (with a grounded excerpt) and the span records the failure.
                 raise RuntimeError("No LLM provider is configured (set GEMINI_API_KEY or OPENAI_API_KEY).")
             # Explicitly flagged mock (ALLOW_MOCK_LLM=1: tests and offline demos) so evals/metrics can exclude it.
-            return LLMResult(text=f"[MOCK:{model_id}] No API keys configured.", model=model_id, mock=True)
+            return LLMResult(text=f"[MOCK:{model_id}] No API keys configured.", model=model_id, mock=True,
+                             cost_status="mock")
 
         if "gemini" in model_id.lower():
             if not gemini_key:
@@ -348,12 +478,7 @@ class ModelClient:
                     raise RuntimeError(f"Gemini API returned {e.code}") from e
                 raise
 
-            pt = getattr(usage, "prompt_token_count", 0) or 0
-            ct = (getattr(usage, "candidates_token_count", 0) or 0) + (getattr(usage, "thoughts_token_count", 0) or 0)
-            return LLMResult(text=text, model=model_id,
-                             prompt_tokens=pt, completion_tokens=ct,
-                             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                             cost_usd=_cost(model_id, pt, ct))
+            return _result(text, model_id, _gemini_usage(usage), t0)
 
         if "gpt" in model_id.lower() or is_vllm:
             base_url = os.getenv("VLLM_HOST") or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -368,12 +493,7 @@ class ModelClient:
             if r.status_code != 200:
                 raise RuntimeError(f"OpenAI/vLLM API returned {r.status_code}")
             data = r.json()
-            usage = data.get("usage", {})
-            pt, ct = usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
-            return LLMResult(text=data["choices"][0]["message"]["content"], model=model_id,
-                             prompt_tokens=pt, completion_tokens=ct,
-                             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                             cost_usd=_cost(model_id, pt, ct))
+            return _result(data["choices"][0]["message"]["content"], model_id, _openai_usage(data), t0)
 
         if is_ollama:
             ollama_url = os.getenv("OLLAMA_HOST", "http://localhost:11434")
@@ -383,10 +503,6 @@ class ModelClient:
             if r.status_code != 200:
                 raise RuntimeError(f"Ollama API returned {r.status_code}")
             data = r.json()
-            pt, ct = data.get("prompt_eval_count", 0), data.get("eval_count", 0)
-            return LLMResult(text=data.get("response", ""), model=model_id,
-                             prompt_tokens=pt, completion_tokens=ct,
-                             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                             cost_usd=_cost(model_id, pt, ct))
+            return _result(data.get("response", ""), model_id, _ollama_usage(data), t0)
 
         raise RuntimeError(f"Unsupported model provider for {model_id}")

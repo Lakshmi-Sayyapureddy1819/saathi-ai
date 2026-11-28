@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, api } from "./api";
-import type { ChatMessage, GroundingModeName, SessionView } from "./types";
+import type { ChatMessage, GroundingModeName, SessionView, VoicePlaybackReport, VoiceTurnTiming } from "./types";
 
 const STORE_KEY = "saathi.session"; // sessionStorage: per-tab, cleared when the tab closes
 
@@ -65,14 +65,14 @@ export function useSession() {
     } finally { setStarting(false); }
   }, []);
 
-  const send = useCallback(async (text: string, channel: "web" | "voice" = "web") => {
+  const send = useCallback(async (text: string, channel: "web" | "voice" = "web", voice?: VoiceTurnTiming) => {
     const s = stored.current;
     if (!s || busy) return;
     setBusy(true); setError(null);
     setPending({ id: -1, role: "user", kind: "answer", text, at: new Date().toISOString(), trace_id: null,
                  emergency: null, confirmation: null, clientState: "sending" });
     try {
-      setSession(await api.send(s.id, s.token, text, channel));
+      setSession(await api.send(s.id, s.token, text, channel, voice));
       setPending(null);
     } catch (e) {
       const err = e instanceof ApiError ? e : new ApiError(0, "Something went wrong.");
@@ -85,6 +85,13 @@ export function useSession() {
       }
     } finally { setBusy(false); }
   }, [busy, clear]);
+
+  // Best-effort: a lost playback report must never disturb the conversation, so failures are ignored.
+  const playback = useCallback((report: VoicePlaybackReport) => {
+    const s = stored.current;
+    if (!s) return;
+    void api.voicePlayback(s.id, s.token, report).catch(() => undefined);
+  }, []);
 
   const retry = useCallback(() => { if (error) { const t = error.text; setPending(null); void send(t); } }, [error, send]);
   const dismissError = useCallback(() => { setPending(null); setError(null); }, []);
@@ -110,5 +117,5 @@ export function useSession() {
   }, [clear]);
 
   const messages: ChatMessage[] = pending ? [...(session?.messages ?? []), pending] : session?.messages ?? [];
-  return { session, messages, busy, starting, restoring, notice, setNotice, error, start, send, retry, dismissError, end, setGrounding, reminderCall };
+  return { session, messages, busy, starting, restoring, notice, setNotice, error, start, send, playback, retry, dismissError, end, setGrounding, reminderCall };
 }

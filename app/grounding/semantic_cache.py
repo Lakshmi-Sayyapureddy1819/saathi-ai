@@ -156,6 +156,11 @@ def _jaccard(q1: str, q2: str) -> float:
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
+def _bypass_reason(m: "re.Match") -> str:
+    """Fixed vocabulary only: the query text itself is never reported."""
+    return "digits_or_package_code" if any(ch.isdigit() for ch in m.group(0)) else "member_or_booking_term"
+
+
 def _pack(vec: List[float]) -> str:
     """float32, base64: 4 bytes per dimension instead of ~20 as JSON text."""
     return base64.b64encode(array("f", vec).tobytes()).decode("ascii")
@@ -247,7 +252,7 @@ class SemanticCache:
         logging.warning("Semantic cache: Redis unavailable (%s); using the in-process cache for %.0fs.",
                         type(exc).__name__, REDIS_RETRY_AFTER_S)
 
-    def _redis_get(self, qv: List[float]) -> Optional[str]:
+    def _redis_get(self, qv: List[float], rep: Optional[dict] = None) -> Optional[str]:
         r = self._client()
         if r is None:
             return None
@@ -267,6 +272,8 @@ class SemanticCache:
             if dead:
                 r.zrem(self._idx(), *dead)
                 self.expired += len(dead)
+            if rep is not None:
+                rep["similarity_score"] = round(best, 4)
             return best_resp if best_resp is not None and best >= self.threshold else None
         except Exception as e:  # noqa: BLE001
             self._redis_failed(e)
@@ -299,11 +306,33 @@ class SemanticCache:
         self._backend = "jaccard-fallback"
         return _jaccard(q, cq)
 
-    def get(self, query: str) -> Optional[str]:
+    def _backend_name(self) -> str:
+        if self._rest_url:
+            return "upstash"
+        if self._redis_url or self._redis is not None:
+            return "redis"
+        return "memory"
+
+    def get(self, query: str, info: Optional[dict] = None) -> Optional[str]:
+        """Cached answer for `query`, or None. If `info` is passed it is filled with the outcome for telemetry:
+        status (hit | miss | bypass | error), similarity_score, bypass_reason, error, backend, lookup_latency_ms.
+        `info` never contains the query text."""
+        rep: dict = info if info is not None else {}
+        rep.update(status="miss", similarity_score=None, bypass_reason=None, error=None,
+                   backend=self._backend_name(), threshold=self.threshold)
+        t0 = time.perf_counter()
+        try:
+            return self._get(query, rep)
+        finally:
+            rep["lookup_latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+
+    def _get(self, query: str, rep: dict) -> Optional[str]:
         with self._lock:
             self.lookups += 1
-            if _BYPASS.search(query):
+            m = _BYPASS.search(query)
+            if m:
                 self.bypassed += 1
+                rep.update(status="bypass", bypass_reason=_bypass_reason(m))
                 return None
             self._purge_expired()
             if not self.cache and not self._redis_connected and not self._configured():
@@ -311,23 +340,39 @@ class SemanticCache:
             # Exact match fast path for in-memory cache: instantaneous return when Redis is not configured
             if not (self._redis_connected or self._configured()) and query in self.cache:
                 self.hits += 1
+                rep.update(status="hit", similarity_score=1.0, backend="memory")
                 return self.cache[query][1]
         qv = _embed(query)
+        if qv is None and os.getenv("OPENAI_API_KEY"):
+            rep["error"] = "embedding_failed"  # a key is set but the embedding call failed: jaccard fallback below
         if qv is not None:
-            shared = self._redis_get(qv)
+            errors_before = self.redis_errors
+            shared = self._redis_get(qv, rep)
             if shared is not None:
                 with self._lock:
                     self.hits += 1
+                rep.update(status="hit", backend=self._backend_name())
                 return shared
+            if self.redis_errors > errors_before:
+                rep["error"] = "redis_failed"
         with self._lock:
-            best, best_resp = 0.0, None
+            best, best_resp, used_jaccard = 0.0, None, qv is None
             for cq, (cv, resp, _stored) in self.cache.items():
+                if qv is None or cv is None:
+                    used_jaccard = True
                 s = self._score(query, qv, cq, cv)
                 if s > best:
                     best, best_resp = s, resp
+            if self.cache:
+                prior = rep.get("similarity_score")
+                rep["similarity_score"] = round(max(best, prior or 0.0), 4)
+                rep["backend"] = "jaccard-fallback" if used_jaccard else "memory"
             if best_resp is not None and best >= self.threshold:
                 self.hits += 1
+                rep.update(status="hit")
                 return best_resp
+        if rep.get("error"):
+            rep["status"] = "error"
         return None
 
     def _do_set(self, query: str, response: str) -> None:

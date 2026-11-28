@@ -166,12 +166,12 @@ idempotency. 7. `LAB_FAILURE_RATE=1` for handoff and coordinator approval. 8. Ta
 
 ## 14. Git state (nothing committed or pushed by me)
 Final `git status`: modified `EVALS.md`, `SUBMISSION_READINESS_REPORT.md`; untracked
-`evaluations/snapshots/eval_results_2026-11-23.json`. Everything else is already in commits made by the other session (latest
+`evaluations/snapshots/mode_ab_eval_2026-11-23.json`. Everything else is already in commits made by the other session (latest
 `1f0c909`), including my earlier edits. Scratch logs in the repo root are git-ignored (`*.log`). A scan of tracked and untracked
 files for Gemini, OpenAI, Langfuse and Telegram key patterns found **no secrets**; `.env` is ignored and untracked.
 
 Suggested logical commits for the two remaining files: (1) `docs(evals): publish 2026-11-23 live run with change explanation`
-(`EVALS.md`, `evaluations/snapshots/eval_results_2026-11-23.json`); (2) `docs: reconcile submission readiness report`.
+(`EVALS.md`, `evaluations/snapshots/mode_ab_eval_2026-11-23.json`); (2) `docs: reconcile submission readiness report`.
 
 ## 15. Addendum: "yes" not responding (reported by the user, same day)
 - **Cause (reproduced):** `.env` sets `LAB_BACKEND=http`, `LAB_API_URL=http://127.0.0.1:8100`, but the partner service

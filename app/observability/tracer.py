@@ -14,7 +14,7 @@ import os
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Iterator, Optional, List
 
 from pydantic import BaseModel, ConfigDict
@@ -160,6 +160,8 @@ def init_langfuse(client: Any = None, check_auth: Optional[bool] = None) -> None
         logger.warning("Langfuse %s", _lf_init_note)
 
 
+# OpenTelemetry's resource reads OTEL_SERVICE_NAME; without it Langfuse shows "unknown_service". Set before the client exists.
+os.environ.setdefault("OTEL_SERVICE_NAME", "saathi-care-ai")
 init_langfuse()
 
 
@@ -215,6 +217,11 @@ class Span:
                 tm["completion_tokens"] += int(meta["completion_tokens"])
             if meta.get("cost_usd") is not None:
                 tm["cost_usd"] += float(meta["cost_usd"])
+            # Unknown values are never summed as zero: they are counted, so a turn total can say it is incomplete.
+            if meta.get("usage_reported") is False and not meta.get("mock"):
+                tm["unknown_usage_calls"] += 1
+            if "cost_usd" in meta and meta["cost_usd"] is None and not meta.get("mock"):
+                tm["unpriced_calls"] += 1
 
     def set_input(self, value: Any) -> None:
         self.record["input"] = _mask(value)
@@ -258,7 +265,8 @@ def span(name: str, trace_id: str, kind: str = "node", input: Any = None, **meta
 
     tm_token = None
     if kind == "root":
-        tm_token = _turn_metrics.set({"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0})
+        tm_token = _turn_metrics.set({"prompt_tokens": 0, "completion_tokens": 0, "cost_usd": 0.0,
+                                      "unknown_usage_calls": 0, "unpriced_calls": 0})
 
     lf_cm, lf_obs, lf_token, lf_attrs = None, None, None, None
     if _langfuse is not None:
@@ -268,17 +276,24 @@ def span(name: str, trace_id: str, kind: str = "node", input: Any = None, **meta
                 kw["model"] = metadata["model"]
             if not _lf_active.get():  # outermost span of this call tree: bind it to OUR trace id
                 kw["trace_context"] = {"trace_id": trace_id}
-            lf_cm = _langfuse.start_as_current_observation(**kw)
-            lf_obs = lf_cm.__enter__()
-            lf_token = _lf_active.set(True)
-            if kind == "root":  # trace-level attributes, propagated to every child observation
+            if kind == "root":
+                # Trace-level attributes (user, session, version, tags) are entered BEFORE the root observation starts,
+                # so the root observation itself carries them, and every child created inside inherits them.
                 lf_attrs = _trace_attributes(name, metadata)
                 if lf_attrs is not None:
                     lf_attrs.__enter__()
+            lf_cm = _langfuse.start_as_current_observation(**kw)
+            lf_obs = lf_cm.__enter__()
+            lf_token = _lf_active.set(True)
         except Exception as e:
             rec["langfuse_error"] = _lf_fail(f"start span '{name}'", e)
             if lf_token is not None:
                 _lf_active.reset(lf_token)
+            if lf_attrs is not None:
+                try:
+                    lf_attrs.__exit__(None, None, None)
+                except Exception:  # noqa: BLE001 - never let attribute cleanup break a turn
+                    pass
             lf_cm = lf_obs = lf_token = lf_attrs = None
     try:
         yield s
@@ -303,6 +318,10 @@ def span(name: str, trace_id: str, kind: str = "node", input: Any = None, **meta
                 rec["metadata"].setdefault("completion_tokens", ct)
                 rec["metadata"].setdefault("total_tokens", pt + ct)
                 rec["metadata"].setdefault("cost_usd", cost)
+                # Totals above exclude unknown values; these fields say how many calls were left out.
+                rec["metadata"]["unknown_usage_calls"] = tm["unknown_usage_calls"]
+                rec["metadata"]["unpriced_calls"] = tm["unpriced_calls"]
+                rec["metadata"]["totals_complete"] = tm["unknown_usage_calls"] == 0 and tm["unpriced_calls"] == 0
         if lf_cm is not None:
             try:
                 md = rec["metadata"]
@@ -312,12 +331,30 @@ def span(name: str, trace_id: str, kind: str = "node", input: Any = None, **meta
                 if rec.get("output") is not None:
                     upd["output"] = rec["output"]
                 if kind == "llm":
-                    if md.get("prompt_tokens") is not None or md.get("completion_tokens") is not None:
-                        upd["usage_details"] = {"input": md.get("prompt_tokens", 0), "output": md.get("completion_tokens", 0)}
+                    # Only what the provider reported. Langfuse's convention (see its OpenAI mapping): "input" is the
+                    # uncached part and cached tokens go under "input_cached_tokens". Unknown counts are omitted, not 0.
+                    pt, ct, cached = md.get("prompt_tokens"), md.get("completion_tokens"), md.get("cached_input_tokens")
+                    usage: dict = {}
+                    if pt is not None:
+                        usage["input"] = max(pt - (cached or 0), 0)
+                    if cached is not None:
+                        usage["input_cached_tokens"] = cached
+                    if ct is not None:
+                        usage["output"] = ct
+                    if usage:
+                        upd["usage_details"] = usage
                     if md.get("cost_usd") is not None:
                         upd["cost_details"] = {"total": md["cost_usd"]}
+                    # usage_status / cost_status are explicit so an empty field is never mistaken for a zero or a bug
+                    upd_meta = {"usage_status": "mock" if md.get("mock") else ("reported" if md.get("usage_reported") else "missing"),
+                                "cost_status": md.get("cost_status", "unknown")}
+                    upd["metadata"] = _plain({**upd["metadata"], **upd_meta})
                 if rec["status"] == "error":
                     upd["level"], upd["status_message"] = "ERROR", rec.get("error", "")
+                elif kind == "llm" and md.get("failed"):
+                    # A provider attempt that failed is handled inside the client (fallback or "all models failed"), so
+                    # the exception never reaches this span. Mark it here so the failed attempt is visible as an error.
+                    upd["level"], upd["status_message"] = "ERROR", str(md.get("error", ""))
                 lf_obs.update(**upd)
                 if kind == "root" and (rec.get("input") is not None or rec.get("output") is not None):
                     lf_obs.set_trace_io(input=rec.get("input"), output=rec.get("output"))
@@ -337,6 +374,27 @@ def span(name: str, trace_id: str, kind: str = "node", input: Any = None, **meta
         _write(rec)
 
 
+@contextmanager
+def attached_span(name: str, trace_id: str, *, session_id: str, member_id: str, channel: str,
+                  **metadata) -> Iterator[Span]:
+    """A span reported for an EXISTING turn trace (browser-measured STT / TTS timings).
+
+    Session and user attributes are applied BEFORE the observation starts, so the observation carries them (the root
+    span's order is the same, see `span`). Unlike a root span it does not rename the trace: the turn owns the name.
+    Timings in `metadata` are client-reported, not measured by the server."""
+    if _langfuse is not None:
+        from langfuse import propagate_attributes
+        attrs = propagate_attributes(user_id=str(member_id) if member_id else None,
+                                     session_id=str(session_id) if session_id else None,
+                                     tags=["saathi", f"channel:{channel}"], metadata={"channel": channel})
+    else:
+        attrs = nullcontext()
+    with attrs:
+        with span(name, trace_id, kind="tool", session_id=session_id, member_id=member_id, channel=channel,
+                  client_reported=True, **metadata) as s:
+            yield s
+
+
 def get_current_turn_metrics() -> dict:
     """Return metrics accumulated during the current root span turn."""
     tm = _turn_metrics.get()
@@ -344,7 +402,8 @@ def get_current_turn_metrics() -> dict:
         return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0}
     pt = tm.get("prompt_tokens", 0)
     ct = tm.get("completion_tokens", 0)
-    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "cost_usd": round(tm.get("cost_usd", 0.0), 6)}
+    return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct, "cost_usd": round(tm.get("cost_usd", 0.0), 6),
+            "unknown_usage_calls": tm.get("unknown_usage_calls", 0), "unpriced_calls": tm.get("unpriced_calls", 0)}
 
 
 def get_conversation_metrics(session_id: str, trace_file: Optional[str] = None) -> ConversationMetrics:

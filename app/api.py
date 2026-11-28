@@ -44,11 +44,11 @@ from app.api_schemas import (
     MAX_MESSAGE_CHARS, ApprovalItem, ApprovalList, BookingConfirmation, BookingItem, BookingView, ChatMessage, ConfigView,
     CoordinatorDecisionRequest, CreateSessionRequest, DateOption, DeleteResponse, EmergencyView, GroundingView, HandoffView,
     MemberPublic, MessageKind, PackageOption, ProgramSummary, SendMessageRequest, SessionCreated, SessionView,
-    SetGroundingRequest, ConversationMetricsView, TurnMetricsView, ReminderCallView,
+    SetGroundingRequest, ConversationMetricsView, TurnMetricsView, ReminderCallView, VoicePlaybackReport, VoiceTurnTiming,
 )
 from app.channels.outbound import run_scripted_call
 from app.config import Readiness, get_settings, readiness
-from app.observability.tracer import flush, new_trace_id, span
+from app.observability.tracer import attached_span, flush, new_trace_id, span
 from app.persistence.store import StoredSession, get_store
 from app.tools.lab_tools import LabTools
 from app.grounding.semantic_cache import CacheStats, wellness_cache
@@ -511,6 +511,29 @@ def _kind_for(triage: str, node: str, confirmed: bool, pending: bool) -> Message
     return "answer"
 
 
+def _record_browser_stt(session: UserSessionState, trace_id: str, t: VoiceTurnTiming) -> None:
+    """Browser speech-to-text timings for one turn, as a `voice:stt` span on that turn's trace. Only numbers are stored."""
+    with attached_span("voice:stt", trace_id, session_id=session.session_id, member_id=session.member.member_id,
+                       channel="voice", endpoint_wait_ms=t.endpoint_wait_ms,
+                       stt_confidence=t.stt_confidence, transcript_chars=t.transcript_chars):
+        pass  # the span's duration is the server's receive time; the browser's timings are the metadata above
+
+
+@app.post("/api/sessions/{session_id}/voice-playback", status_code=204)
+async def report_voice_playback(session_id: str, req: VoicePlaybackReport,
+                                authorization: Optional[str] = Header(default=None)) -> None:
+    """Browser speech-synthesis timings for one reply, recorded as a `voice:tts` span on that reply's turn trace."""
+    rec = _get_record(session_id, authorization)
+    known = {t.trace_id for t in rec.session.turn_history} | {rec.session.trace_id}
+    if req.trace_id not in known:  # only this session's own turns can receive playback timings
+        raise HTTPException(404, "No such turn in this session.")
+    with attached_span("voice:tts", req.trace_id, session_id=rec.session.session_id,
+                       member_id=rec.session.member.member_id, channel="voice",
+                       tts_first_audio_ms=req.tts_first_audio_ms, tts_ms=req.tts_ms, barged_in=req.barged_in):
+        pass
+    flush(background=True)
+
+
 @app.post("/api/sessions/{session_id}/messages", response_model=SessionView)
 async def send_message(session_id: str, req: SendMessageRequest,
                        authorization: Optional[str] = Header(default=None)) -> SessionView:
@@ -519,14 +542,19 @@ async def send_message(session_id: str, req: SendMessageRequest,
         raise HTTPException(409, "This session is waiting for a care coordinator to decide on your booking.")
     if not _rate_ok(rec.sent, MSGS_PER_MINUTE):
         raise HTTPException(429, "You are sending messages too quickly.")
+    if req.voice is not None and req.channel != "voice":
+        raise HTTPException(422, "Voice timings are only accepted with channel 'voice'.")
     async with rec.lock:  # one turn at a time per session
         if req.channel:
             rec.session.channel = req.channel
         rec.handoff = HandoffView()  # a previous decision banner is history once the member moves on
         before = len(rec.session.member.past_bookings)
         rec.add("user", req.text)
+        tid = new_trace_id()
+        if req.voice is not None:  # the browser's recognition timings go on the same trace, before the turn
+            _record_browser_stt(rec.session, tid, req.voice)
         try:
-            res = await _engine.turn(req.text, rec.session)
+            res = await _engine.turn(req.text, rec.session, trace_id=tid)
         except Exception as e:  # noqa: BLE001 - report, don't leak internals or details of the member's text
             rec.add("system", "Something went wrong on our side. Please try again.", kind="answer")
             raise HTTPException(500, f"Turn failed ({type(e).__name__}).") from e

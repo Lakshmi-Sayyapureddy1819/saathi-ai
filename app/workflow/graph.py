@@ -212,9 +212,11 @@ class WorkflowGraph:
     def _input_guard(self, user_text: str, session: UserSessionState) -> GuardVerdict:
         """Jailbreak / prompt-injection check (deterministic). Logs the rule name only, never the user's words."""
         with span("input_guard", self._tid(session), kind="guardrail", member_id=session.member.member_id,
-                  channel=session.channel, session_id=session.session_id, prompt_version=PROMPT_VERSION) as s:
+                  channel=session.channel, session_id=session.session_id, prompt_version=PROMPT_VERSION,
+                  input=user_text) as s:  # free text: redacted in the trace unless LANGFUSE_CAPTURE_CONTENT is on
             verdict = check_injection(user_text)
             s.set(blocked=verdict.blocked, rule=verdict.rule or "none")
+            s.set_output({"blocked": verdict.blocked, "rule": verdict.rule or "none"})  # structured verdict, not text
             return verdict
 
     def node_emergency(self, user_text: str, session: UserSessionState) -> Tuple[str, UserSessionState]:
@@ -323,6 +325,51 @@ class WorkflowGraph:
         return bool(COACH_TRIGGERS.search(user_text) or LAB_TRIGGERS.search(user_text)
                     or RECORD_TRIGGERS.search(user_text) or self.lab_tools.mentions_test(user_text))
 
+    @staticmethod
+    def _cache_md(session: UserSessionState) -> dict:
+        return {"session_id": session.session_id, "member_id": session.member.member_id,
+                "channel": session.channel, "prompt_version": PROMPT_VERSION}
+
+    @staticmethod
+    def _cache_attrs(info: dict, llm_skipped: bool) -> dict:
+        """Span attributes for one lookup. Never the query text: only status, scores, fixed reason codes and class names.
+        latency_saved_ms is not recorded: the original generation time is not stored with a cache entry, so the saving
+        cannot be measured (it is omitted rather than guessed)."""
+        attrs = {"cache_status": info.get("status", "error"), "similarity_score": info.get("similarity_score"),
+                 "similarity_threshold": info.get("threshold", wellness_cache.threshold),
+                 "bypass_reason": info.get("bypass_reason"), "lookup_latency_ms": info.get("lookup_latency_ms", 0.0),
+                 "cache_backend": info.get("backend"), "embedding_model": EMBED_MODEL,
+                 "llm_skipped": llm_skipped, "error_type": info.get("error")}
+        return {k: v for k, v in attrs.items() if v is not None}
+
+    def _lookup_cache(self, user_text: str, tid: str, session: UserSessionState) -> Optional[str]:
+        """Semantic-cache lookup inside a `semantic_cache_lookup` child span of the Coach node. Returns the cached answer or
+        None. Any cache or telemetry fault fails open: the caller then runs the normal Coach path."""
+        info: dict = {}
+        cached: Optional[str] = None
+        try:
+            with span("semantic_cache_lookup", tid, kind="tool", **self._cache_md(session)) as s:
+                try:
+                    cached = wellness_cache.get(user_text, info)
+                except Exception as e:  # noqa: BLE001 - a cache fault must never break a reply
+                    cached = None
+                    info.update(status="error", error=type(e).__name__)
+                    logging.warning("Semantic cache lookup failed (%s); continuing with the Coach", type(e).__name__)
+                s.set(**self._cache_attrs(info, llm_skipped=bool(cached)))
+        except Exception as e:  # noqa: BLE001 - telemetry failure: keep the reply path intact
+            logging.warning("Semantic cache telemetry failed (%s)", type(e).__name__)
+            return None
+        return cached
+
+    def _record_cache_bypass(self, tid: str, session: UserSessionState, reason: str) -> None:
+        """One span for a turn that never consults the cache (no lookup was attempted)."""
+        try:
+            with span("semantic_cache_lookup", tid, kind="tool", **self._cache_md(session)) as s:
+                s.set(**self._cache_attrs({"status": "bypass", "bypass_reason": reason, "lookup_latency_ms": 0.0},
+                                          llm_skipped=False))
+        except Exception as e:  # noqa: BLE001
+            logging.warning("Semantic cache telemetry failed (%s)", type(e).__name__)
+
     def node_program_coach(self, user_text: str, session: UserSessionState) -> Tuple[str, UserSessionState]:
         tid = self._tid(session)
         session.active_node = "node_program_coach"
@@ -330,9 +377,19 @@ class WorkflowGraph:
         history = coach_history(session)
         # The shared answer cache is keyed by the question alone, so it is only safe for a conversation's FIRST coach
         # turn: with history, "tell me more" means different things and must never get another member's cached answer.
-        cacheable = self.use_cache and session.grounding_mode.mode == "mode_a_rag" and not history
-        if cacheable:
-            cached_response = wellness_cache.get(user_text)
+        if not self.use_cache:
+            bypass_reason = "cache_disabled"
+        elif session.grounding_mode.mode != "mode_a_rag":
+            bypass_reason = "mode_b_facts"
+        elif history:
+            bypass_reason = "conversation_history"
+        else:
+            bypass_reason = None
+        cacheable = bypass_reason is None
+        if not cacheable:
+            self._record_cache_bypass(tid, session, bypass_reason)
+        else:
+            cached_response = self._lookup_cache(user_text, tid, session)
             if cached_response:
                 titles = self.engine.source_titles()  # a cached answer cites library docs: re-verify against them
                 check = verify_citations(cached_response, list(titles), titles)

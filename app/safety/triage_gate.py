@@ -76,7 +76,13 @@ COMPILED_RED_FLAGS = {
         r"khoon(?!\s*(?:ki|ka|ke)\s*(?:jaanch|janch|test|report|checkup|check)\b)|vomiting\s*blood|khoon\s*ki\s*ulti|"
         r"uncontrolled\s*bleeding|severe\s*bleeding|heavy\s*blood\s*loss)\b",
         re.IGNORECASE
-    )
+    ),
+    # Acute Vision Loss / Stroke sign
+    "VISION_LOSS_EMERGENCY": re.compile(
+        r"\b(sudden\s*(?:blindness|vision\s*loss|loss\s*of\s*vision)|cannot\s*see|"
+        r"lost\s*my\s*(?:sight|vision)|aankh\w*\s*ke\s*aage\s*andhera)\b",
+        re.IGNORECASE
+    ),
 }
 
 PATTERNS_RED_CRISIS = COMPILED_RED_FLAGS

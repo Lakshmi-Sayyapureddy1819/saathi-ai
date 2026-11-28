@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { api } from "./api";
 import { needsReview, useVoice, voiceSupported, type VoiceLang } from "./voice";
-import type { SessionView } from "./types";
+import type { SessionView, VoicePlaybackReport, VoiceTurnTiming } from "./types";
 
 export type VoiceUiState = "idle" | "connecting" | "listening" | "processing" | "thinking" | "speaking" | "interrupted" | "error" | "ended";
 export type VoiceErrorKind = "unsupported" | "denied" | "no-device" | "network" | "speech" | null;
@@ -34,12 +34,13 @@ interface Args {
   busy: boolean;
   paused: boolean;
   lang: VoiceLang;
-  send: (text: string, channel: "web" | "voice") => Promise<void> | void;
+  send: (text: string, channel: "web" | "voice", voice?: VoiceTurnTiming) => Promise<void> | void;
+  playback: (report: VoicePlaybackReport) => void;
 }
 
 export interface Review { text: string; confidence: number | null }
 
-export function useVoiceAssistant({ session, busy, paused, lang, send }: Args) {
+export function useVoiceAssistant({ session, busy, paused, lang, send, playback }: Args) {
   const [phase, setPhase] = useState<"off" | "connecting" | "on" | "ended" | "error">("off");
   const [errorKind, setErrorKind] = useState<VoiceErrorKind>(null);
   const [muted, setMuted] = useState(false);
@@ -58,10 +59,13 @@ export function useVoiceAssistant({ session, busy, paused, lang, send }: Args) {
   const staleErr = useRef<string | null>(null); // a speech error left over from a previous attempt must not re-trigger
   const sendRef = useRef(send);
   sendRef.current = send;
+  const playbackRef = useRef(playback);
+  playbackRef.current = playback;
 
   const submit = useCallback((text: string) => {
     setReview(null); setProcessing(true);
-    void sendRef.current(text, "voice");
+    // The recogniser's timings for this transcript travel with the turn (numbers only, never the text).
+    void sendRef.current(text, "voice", voiceRef.current?.turnTiming.current ?? undefined);
   }, []);
 
   const voiceRef = useRef<ReturnType<typeof useVoice> | null>(null);
@@ -69,7 +73,7 @@ export function useVoiceAssistant({ session, busy, paused, lang, send }: Args) {
     const conf = voiceRef.current?.confidenceRef.current ?? null;
     if (needsReview(text, conf, stageRef.current)) { setReview({ text, confidence: conf }); setProcessing(false); }
     else submit(text);
-  }, lang);
+  }, lang, undefined, (report) => playbackRef.current(report));
   voiceRef.current = voice;
 
   const lastAssistant = [...session.messages].reverse().find((m) => m.role === "assistant");
@@ -159,7 +163,11 @@ export function useVoiceAssistant({ session, busy, paused, lang, send }: Args) {
     if (msgs.length <= spoken.current) { spoken.current = msgs.length; return; }
     const fresh = msgs.slice(spoken.current); spoken.current = msgs.length;
     const last = [...fresh].reverse().find((m) => m.role === "assistant");
-    if (last) { setProcessing(false); voiceRef.current?.speak(last.kind === "emergency" ? (last.emergency?.message ?? last.text) : last.text); }
+    if (last) {
+      setProcessing(false);
+      voiceRef.current?.speak(last.kind === "emergency" ? (last.emergency?.message ?? last.text) : last.text,
+                              undefined, last.trace_id ?? undefined);
+    }
   }, [session.messages, phase]);
 
   useEffect(() => { if (busy) setProcessing(false); }, [busy]);

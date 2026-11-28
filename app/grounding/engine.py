@@ -269,8 +269,11 @@ class GroundingEngine:
             "get_schedule": self._tool_schedule, "get_catalogue": self._tool_catalogue}
         facts: Dict[str, JsonValue] = {}
         for name in tools:
-            with span(f"tool:{name}", trace_id, kind="tool", member_id=session.member.member_id):
+            with span(f"tool:{name}", trace_id, kind="tool", member_id=session.member.member_id) as s:
                 facts[TOOL_SOURCE[name]] = registry[name](session, trace_id)
+                # Member data: the trace records which source was read and its size, never the content itself.
+                s.set_output({"source": TOOL_SOURCE[name],
+                              "facts_chars": len(json.dumps(facts[TOOL_SOURCE[name]], default=str))})
         text = json.dumps(facts, indent=2, default=str) if facts else "{}  (no backend facts were requested)"
         return GroundingContext(mode="mode_b_facts", text=text, sources=[TOOL_SOURCE[t] for t in tools],
                                 tools_called=list(tools), empty=not facts,
